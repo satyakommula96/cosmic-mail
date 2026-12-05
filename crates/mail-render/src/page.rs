@@ -186,6 +186,12 @@ fn fix_up(doc: &mut BaseDocument, expand: bool) {
         doc.resolve(0.0);
     }
 
+    // Text that may not wrap but runs past the pane or its table's box
+    // wraps.
+    if wrap_text_running_past_its_box(doc) > 0 {
+        doc.resolve(0.0);
+    }
+
     // Fixed-width tables nested in a card too narrow for them fit it.
     if fit_nested_fixed_tables(doc) > 0 {
         doc.resolve(0.0);
@@ -224,6 +230,13 @@ fn fix_up(doc: &mut BaseDocument, expand: bool) {
     // `_`, `.` and `/`.
     if break_identifiers_in_overflowing_tables(doc) > 0 {
         doc.resolve(0.0);
+        // That may leave little enough over for the padding to give.
+        for _ in 0..3 {
+            if squeeze_cell_padding(doc) == 0 {
+                break;
+            }
+            doc.resolve(0.0);
+        }
     }
 
     // Scroll areas inside the email cannot scroll in a painted page, so they

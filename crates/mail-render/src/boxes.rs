@@ -416,3 +416,148 @@ pub(crate) fn ellipsize_overflowing_text(doc: &mut BaseDocument) -> usize {
     drop(mutator);
     boxes
 }
+
+/// Text that may not wrap (`white-space: nowrap`, a footer line, a long
+/// heading) and so runs past the pane, or makes its table wider than its
+/// box: a browser would scroll the page sideways, which a painted page
+/// does badly, so it wraps. Clipped boxes (an ellipsis), scroll areas and
+/// preformatted text are left alone. Returns how many changed.
+pub(crate) fn wrap_text_running_past_its_box(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    use style::computed_values::text_wrap_mode::T as TextWrapMode;
+    use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+    use style::values::computed::Overflow;
+    let scale = doc.viewport().scale();
+    let pane = doc.viewport().window_size.0 as f32 / scale;
+    let no_wrap = |node: &blitz_dom::Node| {
+        node.primary_styles().is_some_and(|s| {
+            let text = s.get_inherited_text();
+            text.text_wrap_mode == TextWrapMode::Nowrap
+                && text.white_space_collapse == WhiteSpaceCollapse::Collapse
+        })
+    };
+    // Tables (or their cells) reaching past the box they are in.
+    let overflowing: std::collections::HashSet<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(_, n)| {
+            n.element_data()
+                .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+        })
+        .map(|(id, _)| id)
+        .filter(|&t| {
+            let Some(table) = doc.get_node(t) else {
+                return false;
+            };
+            let over = crate::tables::table_cells(doc, t).1.max(0.0);
+            let right =
+                table.absolute_position(0.0, 0.0).x + table.final_layout().size.width + over;
+            let Some(parent) = table.parent.and_then(|p| doc.get_node(p)) else {
+                return false;
+            };
+            let l = parent.final_layout();
+            let room = parent.absolute_position(0.0, 0.0).x + l.size.width
+                - l.padding.right
+                - l.border.right;
+            right > room + 1.0
+        })
+        .collect();
+    let in_overflowing_table = |node: &blitz_dom::Node| {
+        let mut at = node.parent;
+        while let Some(p) = at {
+            if overflowing.contains(&p) {
+                return true;
+            }
+            at = doc.get_node(p).and_then(|n| n.parent);
+        }
+        false
+    };
+    // Scroll areas are widened to show what they hold, and scroll
+    // sideways with the page (see `expand_scroll_areas`).
+    let in_scroll_area = |node: &blitz_dom::Node| {
+        let mut at = node.parent;
+        while let Some(p) = at.and_then(|p| doc.get_node(p)) {
+            if p.primary_styles().is_some_and(|s| {
+                matches!(s.get_box().overflow_x, Overflow::Auto | Overflow::Scroll)
+            }) {
+                return true;
+            }
+            at = p.parent;
+        }
+        false
+    };
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        let Some(el) = node.element_data() else {
+            continue;
+        };
+        // Where nowrap starts, not each element inside it.
+        if !no_wrap(node)
+            || node
+                .parent
+                .and_then(|p| doc.get_node(p))
+                .is_some_and(no_wrap)
+        {
+            continue;
+        }
+        // How far its lines reach: those of the box they are laid out in
+        // (itself, or the nearest block around it), or else the box
+        // around it.
+        let mut at = Some(node);
+        let container = loop {
+            let Some(n) = at else { break None };
+            if n.element_data()
+                .is_some_and(|e| e.inline_layout_data.is_some())
+            {
+                break Some(n);
+            }
+            at = n.parent.and_then(|p| doc.get_node(p));
+        };
+        let (boxed, right) = match container {
+            Some(c) => {
+                let l = c.final_layout();
+                let lines = c
+                    .element_data()
+                    .and_then(|e| e.inline_layout_data.as_ref())
+                    .map_or(l.size.width, |i| i.layout.width() / scale);
+                (
+                    c,
+                    c.absolute_position(0.0, 0.0).x + l.border.left + l.padding.left + lines,
+                )
+            }
+            None => {
+                let Some(p) = node.parent.and_then(|p| doc.get_node(p)) else {
+                    continue;
+                };
+                (
+                    p,
+                    p.absolute_position(0.0, 0.0).x + p.final_layout().size.width,
+                )
+            }
+        };
+        let clipped = boxed
+            .primary_styles()
+            .is_some_and(|s| s.get_box().overflow_x != Overflow::Visible);
+        if clipped || in_scroll_area(node) || (right <= pane + 0.5 && !in_overflowing_table(node)) {
+            continue;
+        }
+        let style = el
+            .attr(blitz_dom::local_name!("style"))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
+        targets.push((id, format!("{style};white-space:normal !important")));
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
+}

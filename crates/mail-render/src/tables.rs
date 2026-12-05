@@ -1114,7 +1114,7 @@ pub(crate) fn separate_collapsed_borders(doc: &mut BaseDocument) -> usize {
 /// The narrowest and widest a cell's content can be laid out (border box,
 /// CSS pixels): from the text layouts inside it, each with what lies
 /// between it and the cell's edges (taken as much on the right as on the
-/// left), and from its pictures set apart from text.
+/// left), and from its pictures and boxes given a width in pixels.
 fn cell_content_widths(
     doc: &BaseDocument,
     cell: blitz_traits::node_id::NodeId,
@@ -1151,7 +1151,8 @@ fn cell_content_widths(
             let extra = around + edge(n);
             least = least.max(widths.min / scale + extra);
             most = most.max(widths.max / scale + extra);
-        } else if tag == "img" {
+        } else if tag == "img" || asked_width(doc, id).and_then(|w| fixed_px(&w)).is_some() {
+            // A picture, or a box given a width in pixels.
             let w = n.final_layout().size.width + around;
             least = least.max(w);
             most = most.max(w);
