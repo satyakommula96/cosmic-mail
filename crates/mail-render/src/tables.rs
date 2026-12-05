@@ -319,11 +319,103 @@ pub(crate) fn squeeze_cell_padding(doc: &mut BaseDocument) -> usize {
     targets.len()
 }
 
+/// The width an element asks for in its style or `width` attribute.
+fn asked_width(doc: &BaseDocument, id: blitz_traits::node_id::NodeId) -> Option<String> {
+    let el = doc.get_node(id)?.element_data()?;
+    let style = el.attr(blitz_dom::local_name!("style")).unwrap_or("");
+    style
+        .split(';')
+        .filter_map(|decl| {
+            let (prop, value) = decl.split_once(':')?;
+            prop.trim().eq_ignore_ascii_case("width").then(|| {
+                value
+                    .trim()
+                    .trim_end_matches("!important")
+                    .trim()
+                    .to_owned()
+            })
+        })
+        .next_back()
+        .or_else(|| {
+            el.attr(blitz_dom::local_name!("width"))
+                .map(|v| v.trim().to_owned())
+        })
+}
+
+/// A width in CSS pixels (`640`, `640px`), if `value` is one.
+fn fixed_px(value: &str) -> Option<f32> {
+    let v = value.to_ascii_lowercase();
+    let number = v.strip_suffix("px").unwrap_or(&v).trim();
+    number.parse::<f32>().ok().filter(|&n| n > 0.0)
+}
+
+/// Fixed-width tables inside another fixed-width table with less room than
+/// they ask for: a template that nests a whole 640px email in a padded
+/// cell of its 640px card. A browser lets the card grow past its width and
+/// the page scroll; these templates' own mobile styles make such tables
+/// `width: 100%`, which is done here too. Outermost tables keep their
+/// width (a wide layout gets its natural width). Returns how many changed.
+pub(crate) fn fit_nested_fixed_tables(doc: &mut BaseDocument) -> usize {
+    use blitz_traits::node_id::NodeId;
+    let is_table = |doc: &BaseDocument, id: NodeId| {
+        doc.get_node(id)
+            .and_then(|n| n.element_data())
+            .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+    };
+    let targets: Vec<(NodeId, String)> = doc
+        .tree()
+        .iter()
+        .filter_map(|(id, node)| {
+            if !is_table(doc, id) {
+                return None;
+            }
+            let width = asked_width(doc, id).and_then(|w| fixed_px(&w))?;
+            // The nearest table around it that asks for a fixed width.
+            let mut up = node.parent;
+            let (outer, outer_width) = loop {
+                let p = up?;
+                if is_table(doc, p)
+                    && let Some(w) = asked_width(doc, p).and_then(|w| fixed_px(&w))
+                {
+                    break (doc.get_node(p)?, w);
+                }
+                up = doc.get_node(p)?.parent;
+            };
+            // Its room there: the outer table's width less the inset on
+            // the left, taken on the right too.
+            let inset = node.absolute_position(0.0, 0.0).x - outer.absolute_position(0.0, 0.0).x;
+            let room = outer_width - 2.0 * inset.max(0.0);
+            (width > room + 1.0).then(|| {
+                let style = node
+                    .element_data()?
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                Some((id, format!("{style};width:100% !important")))
+            })?
+        })
+        .collect();
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
+}
+
 /// Tables wider than the box holding them, where cells ask for fixed
 /// widths (`<th style="width:80px">`). A browser keeps those widths and
 /// scrolls the table inside its `overflow-x: auto` wrapper, or lets it run
 /// past its card; a painted page can do neither well, so the widest of
-/// those widths shrink, down to a common width, until the table fits. Tables
+/// those widths shrink, down to a common width but never below what their
+/// content needs, until the table fits. Tables
 /// that set their own fixed width, or `table-layout: fixed`, are left
 /// alone. Returns how many cells changed.
 pub(crate) fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
@@ -332,28 +424,6 @@ pub(crate) fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
     let tag = |doc: &BaseDocument, id: NodeId| -> Option<String> {
         let el = doc.get_node(id)?.element_data()?;
         Some(AsRef::<str>::as_ref(&el.name.local).to_owned())
-    };
-    // The width an element asks for in its style or `width` attribute.
-    let asked_width = |doc: &BaseDocument, id: NodeId| -> Option<String> {
-        let el = doc.get_node(id)?.element_data()?;
-        let style = el.attr(blitz_dom::local_name!("style")).unwrap_or("");
-        style
-            .split(';')
-            .filter_map(|decl| {
-                let (prop, value) = decl.split_once(':')?;
-                prop.trim().eq_ignore_ascii_case("width").then(|| {
-                    value
-                        .trim()
-                        .trim_end_matches("!important")
-                        .trim()
-                        .to_owned()
-                })
-            })
-            .next_back()
-            .or_else(|| {
-                el.attr(blitz_dom::local_name!("width"))
-                    .map(|v| v.trim().to_owned())
-            })
     };
     let is_fixed = |v: &str| {
         let v = v.to_ascii_lowercase();
@@ -381,7 +451,9 @@ pub(crate) fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
         }
         // This table's own cells that ask for a fixed width, by row.
         let (own, over) = table_cells(doc, table);
-        let cells: Vec<(NodeId, NodeId, f32)> = own
+        // Each with the narrowest its content allows (its longest word, its
+        // pictures), below which it never goes.
+        let cells: Vec<(NodeId, NodeId, f32, f32)> = own
             .into_iter()
             .filter_map(|(row, id)| {
                 let w = asked_width(doc, id).filter(|w| is_fixed(w))?;
@@ -392,24 +464,51 @@ pub(crate) fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
                     .trim()
                     .parse::<f32>()
                     .ok()?;
-                Some((row, id, px))
+                let edges = doc.get_node(id).map_or(0.0, |n| {
+                    let l = n.final_layout();
+                    l.padding.left + l.padding.right + l.border.left + l.border.right
+                });
+                let least = cell_content_widths(doc, id).map_or(0.0, |(lo, _)| lo - edges);
+                Some((row, id, px, least.clamp(0.0, px)))
             })
             .collect();
         // The row asking for the most sets the columns. The widest asks
         // give way first, down to a common width, until the overflow is
         // gone: narrow columns (a count, a date) keep theirs.
-        let mut widths: Vec<f32> = Vec::new();
+        let mut widths: Vec<(f32, f32)> = Vec::new();
         for &(row, ..) in &cells {
-            let w: Vec<f32> = cells.iter().filter(|c| c.0 == row).map(|c| c.2).collect();
-            if w.iter().sum::<f32>() > widths.iter().sum::<f32>() {
+            let w: Vec<(f32, f32)> = cells
+                .iter()
+                .filter(|c| c.0 == row)
+                .map(|c| (c.2, c.3))
+                .collect();
+            if w.iter().map(|w| w.0).sum::<f32>() > widths.iter().map(|w| w.0).sum::<f32>() {
                 widths = w;
             }
         }
         if widths.is_empty() || over <= 1.0 {
             continue;
         }
-        let cut = |level: f32| widths.iter().map(|w| (w - level).max(0.0)).sum::<f32>();
-        let (mut low, mut high) = (0.0f32, widths.iter().copied().fold(0.0, f32::max));
+        // When even their content's narrowest is too wide, the content
+        // must break somewhere: each column keeps a like share of it.
+        let (sum, sum_least) = widths
+            .iter()
+            .fold((0.0, 0.0), |(a, b), (w, least)| (a + w, b + least));
+        let keep = if sum_least > 0.0 {
+            ((sum - over - 1.0) / sum_least).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for w in &mut widths {
+            w.1 *= keep;
+        }
+        let cut = |level: f32| {
+            widths
+                .iter()
+                .map(|(w, least)| (w - level.max(*least)).max(0.0))
+                .sum::<f32>()
+        };
+        let (mut low, mut high) = (0.0f32, widths.iter().map(|w| w.0).fold(0.0, f32::max));
         for _ in 0..24 {
             let mid = (low + high) / 2.0;
             if cut(mid) > over + 1.0 {
@@ -419,7 +518,8 @@ pub(crate) fn relax_overflowing_columns(doc: &mut BaseDocument) -> usize {
             }
         }
         let level = low.floor();
-        for (_, id, px) in cells {
+        for (_, id, px, least) in cells {
+            let level = level.max((least * keep).ceil());
             if px <= level {
                 continue;
             }
@@ -1009,4 +1109,301 @@ pub(crate) fn separate_collapsed_borders(doc: &mut BaseDocument) -> usize {
             .set_attribute(id, name, &format!("{current};{css}"));
     }
     tables
+}
+
+/// The narrowest and widest a cell's content can be laid out (border box,
+/// CSS pixels): from the text layouts inside it, each with what lies
+/// between it and the cell's edges (taken as much on the right as on the
+/// left), and from its pictures set apart from text.
+fn cell_content_widths(
+    doc: &BaseDocument,
+    cell: blitz_traits::node_id::NodeId,
+) -> Option<(f32, f32)> {
+    let scale = doc.viewport().scale();
+    let node = doc.get_node(cell)?;
+    let edge = |n: &blitz_dom::Node| {
+        let l = n.final_layout();
+        l.padding.left + l.padding.right + l.border.left + l.border.right
+    };
+    let cell_x = node.absolute_position(0.0, 0.0).x;
+    let own = edge(node);
+    let (mut least, mut most) = (own, own);
+    let mut stack = vec![cell];
+    while let Some(id) = stack.pop() {
+        let Some(n) = doc.get_node(id) else { continue };
+        let Some(el) = n.element_data() else { continue };
+        // Inline boxes (a badge, a picture in a line) are measured with
+        // the line they sit in; their place in it is no inset.
+        let inline_level = id != cell
+            && n.primary_styles().is_some_and(|s| {
+                s.get_box().display.outside()
+                    == style::values::specified::box_::DisplayOutside::Inline
+            });
+        if inline_level {
+            continue;
+        }
+        let tag: &str = el.name.local.as_ref();
+        let around = 2.0 * (n.absolute_position(0.0, 0.0).x - cell_x).max(0.0);
+        if let Some(inline) = el.inline_layout_data.as_ref() {
+            let widths = inline
+                .content_widths
+                .unwrap_or_else(|| inline.layout.calculate_content_widths());
+            let extra = around + edge(n);
+            least = least.max(widths.min / scale + extra);
+            most = most.max(widths.max / scale + extra);
+        } else if tag == "img" {
+            let w = n.final_layout().size.width + around;
+            least = least.max(w);
+            most = most.max(w);
+        }
+        stack.extend(n.children.iter().copied());
+    }
+    Some((least, most))
+}
+
+/// Column widths of tables too narrow for all of their content on single
+/// lines, shared as a browser does (CSS automatic table layout): each
+/// column gets the width of its longest word, and what is left goes to
+/// the columns in proportion to how much more they could use. Blitz's
+/// grid gives the narrow columns all they want first, so the others are
+/// left a letter or two wide ("Trigger-ed", an address one syllable a
+/// line). Only tables of plain rows (no spans, no tables in their cells)
+/// whose content fits at its narrowest. Returns how many cells changed.
+pub(crate) fn share_column_widths(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use blitz_traits::node_id::NodeId;
+    use style::values::specified::box_::Display;
+    let tables: Vec<NodeId> = doc
+        .tree()
+        .iter()
+        .filter(|(_, node)| {
+            node.element_data()
+                .is_some_and(|el| AsRef::<str>::as_ref(&el.name.local) == "table")
+                && node.primary_styles().is_some_and(|s| {
+                    s.get_box().display == Display::Table
+                        && s.clone_table_layout() != style::computed_values::table_layout::T::Fixed
+                })
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    'tables: for table in tables {
+        let (cells, _) = table_cells(doc, table);
+        if cells.is_empty() {
+            continue;
+        }
+        // Rows in order, each with its cells left to right.
+        let mut rows: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
+        for (row, cell) in cells {
+            match rows.iter_mut().find(|(r, _)| *r == row) {
+                Some((_, list)) => list.push(cell),
+                None => rows.push((row, vec![cell])),
+            }
+        }
+        let x = |id: NodeId| {
+            doc.get_node(id)
+                .map_or(0.0, |n| n.absolute_position(0.0, 0.0).x)
+        };
+        for (_, list) in &mut rows {
+            list.sort_by(|a, b| x(*a).total_cmp(&x(*b)));
+        }
+        let columns = rows[0].1.len();
+        if columns < 2 {
+            continue;
+        }
+        for (_, list) in &rows {
+            if list.len() != columns {
+                continue 'tables;
+            }
+            for &cell in list {
+                let spans = doc
+                    .get_node(cell)
+                    .and_then(|n| n.element_data())
+                    .is_some_and(|el| {
+                        [
+                            blitz_dom::local_name!("colspan"),
+                            blitz_dom::local_name!("rowspan"),
+                        ]
+                        .iter()
+                        .any(|a| el.attr(a.clone()).is_some_and(|v| v.trim() != "1"))
+                    });
+                if spans || holds_table(doc, cell) {
+                    continue 'tables;
+                }
+            }
+        }
+        // The room the columns share: the first row's span, less the
+        // gaps between its cells.
+        let first = &rows[0].1;
+        let width = |id: NodeId| {
+            doc.get_node(id)
+                .map_or(0.0, |n| n.final_layout().size.width)
+        };
+        let Some(node) = doc.get_node(table) else {
+            continue;
+        };
+        let t = node.final_layout();
+        let inner =
+            t.size.width - t.padding.left - t.padding.right - t.border.left - t.border.right;
+        let span = x(first[columns - 1]) + width(first[columns - 1]) - x(first[0]);
+        let gaps = span - first.iter().map(|&c| width(c)).sum::<f32>();
+        let room = inner - gaps.max(0.0);
+        // Each column's narrowest and widest.
+        let mut least = vec![0.0f32; columns];
+        let mut most = vec![0.0f32; columns];
+        for (_, list) in &rows {
+            for (i, &cell) in list.iter().enumerate() {
+                let Some((lo, hi)) = cell_content_widths(doc, cell) else {
+                    continue 'tables;
+                };
+                // A column given a width in pixels is never narrower.
+                let asked = asked_width(doc, cell)
+                    .and_then(|w| fixed_px(&w))
+                    .unwrap_or(0.0);
+                least[i] = least[i].max(lo).max(asked);
+                most[i] = most[i].max(hi).max(least[i]);
+            }
+        }
+        let (sum_least, sum_most) = (least.iter().sum::<f32>(), most.iter().sum::<f32>());
+        if sum_most <= room + 1.0 || sum_least >= room || sum_most - sum_least < 1.0 {
+            continue;
+        }
+        let share = (room - sum_least) / (sum_most - sum_least);
+        let wanted: Vec<f32> = (0..columns)
+            .map(|i| least[i] + (most[i] - least[i]) * share)
+            .collect();
+        if first
+            .iter()
+            .zip(&wanted)
+            .all(|(&c, w)| (width(c) - w).abs() < 2.0)
+        {
+            continue;
+        }
+        for (_, list) in &rows {
+            for (&cell, w) in list.iter().zip(&wanted) {
+                let style = doc
+                    .get_node(cell)
+                    .and_then(|n| n.element_data())
+                    .and_then(|el| el.attr(blitz_dom::local_name!("style")))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                targets.push((
+                    cell,
+                    format!(
+                        "{style};width:{:.2}px !important;box-sizing:border-box !important",
+                        w.floor()
+                    ),
+                ));
+            }
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
+}
+
+/// Cells whose longest word is a little wider than the room for text (a
+/// bold "Triggered" in a 22% column): a browser lets it run into the
+/// cell's padding and the next one's, where `overflow-wrap: break-word`
+/// broke it mid-word. Such words stay whole when they end before the next
+/// cell's text, or within their own cell when the next one has a
+/// background, which Blitz would paint over them. Returns how many
+/// changed.
+pub(crate) fn keep_words_whole_in_cells(doc: &mut BaseDocument) -> usize {
+    use blitz_dom::CopyStyleGetters;
+    use blitz_traits::node_id::NodeId;
+    let scale = doc.viewport().scale();
+    let is_cell = |node: &blitz_dom::Node| {
+        node.element_data()
+            .is_some_and(|el| matches!(AsRef::<str>::as_ref(&el.name.local), "td" | "th"))
+    };
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        if !is_cell(node) {
+            continue;
+        }
+        let cell = node.final_layout();
+        // The word may end where the next cell's text begins, past this
+        // cell's edge, as a browser lets it overflow.
+        let next = node
+            .parent
+            .and_then(|row| doc.get_node(row))
+            .and_then(|row| {
+                let at = row.children.iter().position(|&c| c == id)?;
+                row.children[at + 1..]
+                    .iter()
+                    .filter_map(|&c| doc.get_node(c))
+                    .find(|n| is_cell(n))
+            });
+        // Blitz paints each cell's background over what came before it,
+        // so only a next cell without one can be run into.
+        let painted = |n: &blitz_dom::Node| {
+            n.primary_styles().is_none_or(|s| {
+                s.get_background()
+                    .background_color
+                    .resolve_to_absolute(&s.clone_color())
+                    .alpha
+                    > 0.0
+            })
+        };
+        let limit = match next.filter(|n| !painted(n)) {
+            Some(n) => {
+                let l = n.final_layout();
+                n.absolute_position(0.0, 0.0).x + l.border.left + l.padding.left - 2.0
+            }
+            None => node.absolute_position(0.0, 0.0).x + cell.size.width - cell.border.right,
+        };
+        // The text laid out in this cell (not in cells inside it).
+        let mut stack = vec![id];
+        while let Some(at) = stack.pop() {
+            let Some(n) = doc.get_node(at) else { continue };
+            if at != id && is_cell(n) {
+                continue;
+            }
+            stack.extend(n.children.iter().copied());
+            let Some(el) = n.element_data() else { continue };
+            let Some(inline) = el.inline_layout_data.as_ref() else {
+                continue;
+            };
+            let l = n.final_layout();
+            let left = n.absolute_position(0.0, 0.0).x + l.border.left + l.padding.left;
+            let room =
+                l.size.width - l.padding.left - l.padding.right - l.border.left - l.border.right;
+            let word = inline
+                .content_widths
+                .unwrap_or_else(|| inline.layout.calculate_content_widths())
+                .min
+                / scale;
+            if word > room + 0.5 && left + word <= limit {
+                let style = el
+                    .attr(blitz_dom::local_name!("style"))
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(';')
+                    .to_owned();
+                targets.push((at, format!("{style};overflow-wrap:normal !important")));
+            }
+        }
+    }
+    let mut mutator = doc.mutate();
+    for (id, css) in &targets {
+        let name = blitz_dom::QualName::new(
+            None,
+            blitz_dom::Namespace::from(""),
+            blitz_dom::local_name!("style"),
+        );
+        mutator.set_attribute(*id, name, css);
+    }
+    drop(mutator);
+    targets.len()
 }

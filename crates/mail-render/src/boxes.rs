@@ -273,84 +273,146 @@ pub(crate) fn fit_inline_boxes(doc: &mut BaseDocument) -> usize {
 /// Blitz clips `text-overflow: ellipsis` text where its box ends, often
 /// mid-letter, without the "…" (a long file name in a Gmail Drive chip, a
 /// heading in a narrow column). Text that overflows such a box, a single
-/// line of left-to-right text with nothing but text inside, is cut at the
-/// last letter that leaves room for "…", which follows it. Returns how
-/// many changed.
+/// line of text in either direction, alone or in inline elements (a bold
+/// name, a link), is cut at the last letter in reading order that leaves
+/// room for "…", which follows it. Returns how many boxes changed.
 pub(crate) fn ellipsize_overflowing_text(doc: &mut BaseDocument) -> usize {
     use blitz_traits::node_id::NodeId;
     use parley::layout::PositionedLayoutItem;
-    use style::computed_values::direction::T as Direction;
     use style::values::computed::Overflow;
+    use style::values::specified::box_::DisplayOutside;
     use style::values::specified::text::TextOverflowSide;
     let scale = doc.viewport().scale();
-    let targets: Vec<(NodeId, String)> = doc
-        .tree()
-        .iter()
-        .filter_map(|(id, node)| {
-            let styles = node.primary_styles()?;
-            let overflow = &styles.get_text().text_overflow;
-            let ellipsis = matches!(overflow.second, TextOverflowSide::Ellipsis)
-                || (overflow.sides_are_logical
-                    && matches!(overflow.first, TextOverflowSide::Ellipsis));
-            if !ellipsis
-                || styles.get_box().overflow_x == Overflow::Visible
-                || styles.get_inherited_box().direction == Direction::Rtl
-            {
-                return None;
+    // The text nodes inside an element, in order, if all it holds is text
+    // and inline elements around text.
+    fn text_nodes(doc: &BaseDocument, id: NodeId, out: &mut Vec<NodeId>) -> bool {
+        let Some(node) = doc.get_node(id) else {
+            return false;
+        };
+        node.children.iter().all(|&c| {
+            let Some(child) = doc.get_node(c) else {
+                return false;
+            };
+            if child.text_data().is_some() {
+                out.push(c);
+                return true;
             }
-            // Only text inside, so the cut text can replace it.
-            let text_only = !node.children.is_empty()
-                && node
-                    .children
-                    .iter()
-                    .all(|&c| doc.get_node(c).is_some_and(|n| n.text_data().is_some()));
-            if !text_only {
-                return None;
-            }
-            let inline = node.element_data()?.inline_layout_data.as_ref()?;
-            let layout = &inline.layout;
-            let line = layout.lines().next()?;
-            if layout.lines().nth(1).is_some() {
-                return None;
-            }
-            let outer = node.final_layout();
-            let room = outer.size.width
-                - outer.padding.left
-                - outer.padding.right
-                - outer.border.left
-                - outer.border.right;
-            if room <= 0.0 || layout.width() / scale <= room + 0.5 {
-                return None;
-            }
-            // Room for the text before "…", about an em wide.
-            let em = styles.get_font().font_size.computed_size().px();
-            let limit = (room - em) * scale;
-            let mut cut = None;
-            'runs: for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(run) = item else {
-                    continue;
-                };
-                let mut x = run.offset();
+            let Some(el) = child.element_data() else {
+                return true;
+            };
+            let tag: &str = el.name.local.as_ref();
+            let inline = child.primary_styles().is_some_and(|s| {
+                let display = s.get_box().display;
+                display.outside() == DisplayOutside::Inline && display.is_inline_flow()
+            });
+            inline && !matches!(tag, "img" | "br" | "svg") && text_nodes(doc, c, out)
+        })
+    }
+    let collapse = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut boxes = 0;
+    let mut targets: Vec<(NodeId, String)> = Vec::new();
+    for (id, node) in doc.tree().iter() {
+        let Some(styles) = node.primary_styles() else {
+            continue;
+        };
+        let overflow = &styles.get_text().text_overflow;
+        let ellipsis = matches!(overflow.second, TextOverflowSide::Ellipsis)
+            || (overflow.sides_are_logical && matches!(overflow.first, TextOverflowSide::Ellipsis));
+        if !ellipsis || styles.get_box().overflow_x == Overflow::Visible {
+            continue;
+        }
+        let mut texts = Vec::new();
+        if !text_nodes(doc, id, &mut texts) || texts.is_empty() {
+            continue;
+        }
+        let Some(inline) = node
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+        else {
+            continue;
+        };
+        let layout = &inline.layout;
+        let Some(line) = layout.lines().next() else {
+            continue;
+        };
+        if layout.lines().nth(1).is_some() {
+            continue;
+        }
+        let outer = node.final_layout();
+        let room = outer.size.width
+            - outer.padding.left
+            - outer.padding.right
+            - outer.border.left
+            - outer.border.right;
+        if room <= 0.0 || layout.width() / scale <= room + 0.5 {
+            continue;
+        }
+        // Room for the text before "…", about an em wide. The letters are
+        // counted in reading order, whichever way they run on the line.
+        let em = styles.get_font().font_size.computed_size().px();
+        let limit = (room - em) * scale;
+        let mut clusters: Vec<(usize, f32)> = Vec::new();
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(run) = item {
                 for cluster in run.run().clusters() {
-                    x += cluster.advance();
-                    if x > limit {
-                        cut = Some(cluster.text_range().start);
-                        break 'runs;
-                    }
+                    clusters.push((cluster.text_range().start, cluster.advance()));
                 }
             }
-            let text = inline.text.get(..cut?)?.trim();
-            Some((id, format!("{text}…")))
-        })
-        .collect();
+        }
+        clusters.sort_by_key(|c| c.0);
+        let mut x = 0.0;
+        let Some(cut) = clusters.iter().find_map(|&(start, advance)| {
+            x += advance;
+            (x > limit).then_some(start)
+        }) else {
+            continue;
+        };
+        // Where each text node's text lies in the line's, to cut the one
+        // the cut falls in and empty those after it.
+        let mut edits = Vec::new();
+        let mut at = 0;
+        let mut placed = false;
+        let mut found_all = true;
+        for &t in &texts {
+            let Some(own) = doc.get_node(t).and_then(|n| n.text_data()) else {
+                continue;
+            };
+            let own = collapse(&own.content);
+            if own.is_empty() {
+                if placed {
+                    edits.push((t, String::new()));
+                }
+                continue;
+            }
+            let Some(start) = inline.text.get(at..).and_then(|rest| rest.find(&own)) else {
+                found_all = false;
+                break;
+            };
+            let start = at + start;
+            let end = start + own.len();
+            at = end;
+            if placed {
+                edits.push((t, String::new()));
+            } else if cut <= start {
+                // The cut falls between nodes: "…" takes this one's place.
+                edits.push((t, "…".to_owned()));
+                placed = true;
+            } else if cut < end {
+                let kept = inline.text.get(start..cut).unwrap_or("").trim_end();
+                edits.push((t, format!("{kept}…")));
+                placed = true;
+            }
+        }
+        if !found_all || !placed {
+            continue;
+        }
+        boxes += 1;
+        targets.extend(edits);
+    }
     let mut mutator = doc.mutate();
     for (id, text) in &targets {
-        // The first text child gets the cut text, the others none.
-        let children = mutator.child_ids(*id);
-        for (i, child) in children.into_iter().enumerate() {
-            mutator.set_node_text(child, if i == 0 { text } else { "" });
-        }
+        mutator.set_node_text(*id, text);
     }
     drop(mutator);
-    targets.len()
+    boxes
 }

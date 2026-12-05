@@ -739,3 +739,110 @@ async fn blocked_images_darken_with_the_page() {
         "dark, got {spot:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ellipsis_also_ends_text_in_inline_elements_and_rtl() {
+    let renderer = Renderer::new();
+    let html = r#"<body style="margin:0"><div style="width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Shared by <b>Quarterly</b> <a href="https://example.com">financial_report_final.xlsx</a></div></body>"#;
+    let page = renderer
+        .render_all(90, html.into(), opts(false))
+        .await
+        .unwrap();
+    let text = renderer
+        .select(90, page.generation, Some(((2.0, 9.0), (148.0, 10.0))))
+        .await
+        .unwrap()
+        .text
+        .expect("text is selected");
+    assert!(text.trim_end().ends_with('…'), "{text:?}");
+    assert!(text.starts_with("Shared by Q"), "{text:?}");
+    assert!(!text.contains("financial"), "the end is cut: {text:?}");
+
+    let html = r#"<body style="margin:0"><div dir="rtl" style="width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">مرحبا بكم في التقرير الفصلي الأخير للشركة</div></body>"#;
+    let page = renderer
+        .render_all(91, html.into(), opts(false))
+        .await
+        .unwrap();
+    let text = renderer
+        // From its start on the right to past its end on the left.
+        .select(91, page.generation, Some(((149.0, 9.0), (0.5, 10.0))))
+        .await
+        .unwrap()
+        .text
+        .expect("text is selected");
+    assert!(text.contains('…'), "{text:?}");
+    assert!(!text.contains("للشركة"), "the end is cut: {text:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shrunk_column_widths_keep_room_for_their_content() {
+    // Six columns asking for 300px with a letter in each and six asking
+    // for 60px with a word, in a box much narrower: the narrow ones may
+    // not shrink past their word.
+    let renderer = Renderer::new();
+    let wide = r#"<td style="width:300px">a</td>"#.repeat(6);
+    let narrow = r#"<td style="width:60px;background:#00ff00">Pending</td>"#.repeat(6);
+    let html = format!(
+        r#"<body style="margin:0;font-size:12px;line-height:16px"><div style="width:400px"><table style="width:100%" cellspacing="0" cellpadding="0"><tr>{wide}{narrow}</tr></table></div></body>"#
+    );
+    let page = renderer.render_all(92, html, opts(false)).await.unwrap();
+    assert_eq!(page.width, 400, "no overflow");
+    let green = (0..page.height)
+        .filter(|&y| pixel(&page, 395, y)[..3] == [0, 255, 0])
+        .count();
+    assert!(green <= 20, "each word on one line: {green}px tall");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn words_a_little_too_wide_for_their_cell_stay_whole() {
+    // "Triggered" is wider than the room for text in its 22% column but
+    // fits within its padding and the next cell's: its row is as tall as
+    // with a short word, whatever the font.
+    let renderer = Renderer::new();
+    let row = |label: &str| {
+        format!(
+            r#"<body style="margin:0"><table style="width:400px;table-layout:fixed;background:#00ff00" cellspacing="0"><tr><td style="width:22%;padding:12px 30px 12px 4px;font-weight:bold;font-size:13px;line-height:16px">{label}</td><td style="padding:12px 4px 12px 30px;font-size:13px;line-height:16px">x</td></tr></table></body>"#
+        )
+    };
+    let green = |page: &Page| {
+        (0..page.height)
+            .filter(|&y| pixel(page, 2, y)[..3] == [0, 255, 0])
+            .count()
+    };
+    let short = renderer
+        .render_all(93, row("Trig"), opts(false))
+        .await
+        .unwrap();
+    let long = renderer
+        .render_all(96, row("Triggered"), opts(false))
+        .await
+        .unwrap();
+    assert_eq!(green(&long), green(&short), "one line");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixed_width_tables_nested_in_padded_cells_fit() {
+    // A 640px card whose row holds a 640px table inside 40px of padding.
+    let renderer = Renderer::new();
+    let html = r#"<body style="margin:0"><table width="640" style="width:640px" cellspacing="0" cellpadding="0"><tr><td style="padding:40px"><table width="640" style="width:640px" cellspacing="0" cellpadding="0"><tr><td>Footer text that must stay inside the card</td></tr></table></td></tr></table></body>"#;
+    let options = Options {
+        width: 700,
+        ..opts(false)
+    };
+    let page = renderer.render_all(94, html.into(), options).await.unwrap();
+    assert!(page.width <= 700, "{}px wide", page.width);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixes_hold_when_remote_content_is_allowed() {
+    // A remote style sheet holds back layout until it arrives (here it
+    // never does): the fixes are made once it is in, not on a blank page.
+    let renderer = Renderer::new();
+    let html = r#"<head><link rel="stylesheet" href="http://127.0.0.1:9/fonts.css"></head><body style="margin:0"><table width="640" style="width:640px" cellspacing="0" cellpadding="0"><tr><td style="padding:40px"><table width="640" style="width:640px" cellspacing="0" cellpadding="0"><tr><td>Footer text that must stay inside the card</td></tr></table></td></tr></table></body>"#;
+    let options = Options {
+        width: 700,
+        ..opts(true)
+    };
+    let page = renderer.render_all(95, html.into(), options).await.unwrap();
+    assert!(page.width <= 700, "{}px wide", page.width);
+}

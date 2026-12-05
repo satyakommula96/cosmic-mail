@@ -3,7 +3,9 @@
 //! `cargo run --release -p mail-render --example render_cached [index out.rgba]`
 //!
 //! `ONLY_IDS=1,2,3` renders just those messages; `PNG_DIR=dir` writes each
-//! page there as `<id>.png`. `just render-diff` uses both.
+//! page there as `<id>.png`. `just render-diff` uses both. `REMOTE=1`
+//! downloads remote images, fonts and style sheets, as the app does when
+//! they are allowed.
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -20,7 +22,7 @@ async fn main() {
         let options = mail_render::Options {
             width,
             scale: 1.0,
-            allow_remote: false,
+            allow_remote: std::env::var_os("REMOTE").is_some(),
             dark: std::env::var_os("DARK").is_some(),
         };
         let page = mail_render::Renderer::new()
@@ -76,7 +78,7 @@ async fn main() {
                 .and_then(|w| w.parse().ok())
                 .unwrap_or(700),
             scale: 1.0,
-            allow_remote: false,
+            allow_remote: std::env::var_os("REMOTE").is_some(),
             dark: std::env::var_os("DARK").is_some(),
         };
         // Time to the first strip (what shows first), then to the whole page.
