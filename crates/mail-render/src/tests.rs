@@ -846,3 +846,35 @@ async fn fixes_hold_when_remote_content_is_allowed() {
     let page = renderer.render_all(95, html.into(), options).await.unwrap();
     assert!(page.width <= 700, "{}px wide", page.width);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_that_may_not_wrap_wraps_when_its_table_is_too_wide() {
+    // A footer like Jira's: lines that may not wrap beside a logo, in a
+    // box too narrow for both.
+    let renderer = Renderer::new();
+    let line = "Get notifications on your phone! Download the app for Android or iOS today.";
+    let html = format!(
+        r#"<body style="margin:0"><div style="width:300px"><table style="width:100%"><tr><td style="width:94%"><span style="white-space:nowrap">{line}</span></td><td style="width:10%"><div style="width:100px;height:20px;background:#00ff00"></div></td></tr></table></div></body>"#
+    );
+    let page = renderer.render_all(97, html, opts(false)).await.unwrap();
+    assert_eq!(page.width, 400, "no overflow");
+    let green = (0..page.width)
+        .filter(|&x| (0..page.height).any(|y| pixel(&page, x, y)[..3] == [0, 255, 0]))
+        .max()
+        .expect("the logo shows");
+    assert!(green < 300, "the logo stays in the box: {green}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn text_that_may_not_wrap_in_a_scroll_area_stays_on_one_line() {
+    // Wide data tables in a scroll area are shown whole, to scroll
+    // sideways: their cells keep their lines.
+    let renderer = Renderer::new();
+    let cells = r#"<td style="white-space:nowrap;padding:4px">a value that stays on one line</td>"#
+        .repeat(4);
+    let html = format!(
+        r#"<body style="margin:0"><div style="overflow-x:auto"><table><tr>{cells}</tr></table></div></body>"#
+    );
+    let page = renderer.render_all(98, html, opts(false)).await.unwrap();
+    assert!(page.width > 400, "shown whole: {}px", page.width);
+}
