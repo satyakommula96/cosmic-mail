@@ -764,7 +764,8 @@ async fn ellipsis_also_ends_text_in_inline_elements_and_rtl() {
         .await
         .unwrap();
     let text = renderer
-        .select(91, page.generation, Some(((2.0, 9.0), (148.0, 10.0))))
+        // From its start on the right to past its end on the left.
+        .select(91, page.generation, Some(((149.0, 9.0), (0.5, 10.0))))
         .await
         .unwrap()
         .text
@@ -794,19 +795,29 @@ async fn shrunk_column_widths_keep_room_for_their_content() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn words_a_little_too_wide_for_their_cell_stay_whole() {
+    // "Triggered" is wider than the room for text in its 22% column but
+    // fits within its padding and the next cell's: its row is as tall as
+    // with a short word, whatever the font.
     let renderer = Renderer::new();
-    let html = r#"<body style="margin:0"><table style="width:300px;table-layout:fixed" cellspacing="0"><tr><td style="width:22%;padding:12px;font-weight:bold">Triggered</td><td style="padding:12px">2026-11-28 and more text here</td></tr></table></body>"#;
-    let page = renderer
-        .render_all(93, html.into(), opts(false))
+    let row = |label: &str| {
+        format!(
+            r#"<body style="margin:0"><table style="width:400px;table-layout:fixed;background:#00ff00" cellspacing="0"><tr><td style="width:22%;padding:12px 30px 12px 4px;font-weight:bold;font-size:13px;line-height:16px">{label}</td><td style="padding:12px 4px 12px 30px;font-size:13px;line-height:16px">x</td></tr></table></body>"#
+        )
+    };
+    let green = |page: &Page| {
+        (0..page.height)
+            .filter(|&y| pixel(page, 2, y)[..3] == [0, 255, 0])
+            .count()
+    };
+    let short = renderer
+        .render_all(93, row("Trig"), opts(false))
         .await
         .unwrap();
-    let text = renderer
-        .select(93, page.generation, Some(((13.0, 20.0), (60.0, 34.0))))
+    let long = renderer
+        .render_all(96, row("Triggered"), opts(false))
         .await
-        .unwrap()
-        .text
-        .unwrap_or_default();
-    assert!(text.contains("Triggered"), "{text:?}");
+        .unwrap();
+    assert_eq!(green(&long), green(&short), "one line");
 }
 
 #[tokio::test(flavor = "multi_thread")]
