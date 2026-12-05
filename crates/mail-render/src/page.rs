@@ -58,6 +58,8 @@ pub(crate) struct Started {
     pub(crate) doc: BaseDocument,
     pub(crate) loader: Arc<Loader>,
     pub(crate) options: Options,
+    /// Whether scroll areas are expanded (see [`fix_up`]).
+    pub(crate) expand: bool,
 }
 
 impl Started {
@@ -155,19 +157,48 @@ pub(crate) fn start(
     break_long_words_in_cells(&mut doc);
     doc.resolve(0.0);
 
+    // Remote style sheets hold back layout until they arrive, so with
+    // remote content the fixes wait for [`finish`], made on the layout
+    // with what was downloaded.
+    if !options.allow_remote {
+        fix_up(&mut doc, expand);
+    }
+
+    Started {
+        doc,
+        loader,
+        options,
+        expand,
+    }
+}
+
+/// The fixes made to a laid-out document where Blitz's layout differs from
+/// a browser's, each followed by a new layout if it changed anything.
+fn fix_up(doc: &mut BaseDocument, expand: bool) {
     // Cells a mobile layout turns into blocks stack, instead of vanishing.
-    if stack_block_cells(&mut doc) > 0 {
+    if stack_block_cells(doc) > 0 {
         doc.resolve(0.0);
-        forget_former_tables(&mut doc);
+        forget_former_tables(doc);
     }
 
     // Inline flex boxes stop at their container's width, as in a browser.
-    if fit_inline_boxes(&mut doc) > 0 {
+    if fit_inline_boxes(doc) > 0 {
+        doc.resolve(0.0);
+    }
+
+    // Fixed-width tables nested in a card too narrow for them fit it.
+    if fit_nested_fixed_tables(doc) > 0 {
+        doc.resolve(0.0);
+    }
+
+    // Columns of tables too narrow for their content share the width as
+    // in a browser.
+    if share_column_widths(doc) > 0 {
         doc.resolve(0.0);
     }
 
     // Bullets of right-to-left lists go on the right.
-    if rtl_list_markers_inside(&mut doc) > 0 {
+    if rtl_list_markers_inside(doc) > 0 {
         doc.resolve(0.0);
     }
 
@@ -175,7 +206,7 @@ pub(crate) fn start(
     // ask for let those widths give way, so they fit instead of bleeding.
     // Text wraps anew in the narrower columns, so it may take another go.
     for _ in 0..3 {
-        if relax_overflowing_columns(&mut doc) == 0 {
+        if relax_overflowing_columns(doc) == 0 {
             break;
         }
         doc.resolve(0.0);
@@ -183,7 +214,7 @@ pub(crate) fn start(
     // Tables whose content needs more room than that let their cells'
     // padding give way too.
     for _ in 0..3 {
-        if squeeze_cell_padding(&mut doc) == 0 {
+        if squeeze_cell_padding(doc) == 0 {
             break;
         }
         doc.resolve(0.0);
@@ -191,37 +222,37 @@ pub(crate) fn start(
 
     // Identifiers and paths in tables that still do not fit wrap at their
     // `_`, `.` and `/`.
-    if break_identifiers_in_overflowing_tables(&mut doc) > 0 {
+    if break_identifiers_in_overflowing_tables(doc) > 0 {
         doc.resolve(0.0);
     }
 
     // Scroll areas inside the email cannot scroll in a painted page, so they
     // are expanded to show all of their content.
-    if expand && expand_scroll_areas(&mut doc) > 0 {
+    if expand && expand_scroll_areas(doc) > 0 {
         doc.resolve(0.0);
     }
 
     // Columns too narrow for their unbreakable content get widened.
-    if widen_squeezed_columns(&mut doc) > 0 {
+    if widen_squeezed_columns(doc) > 0 {
+        doc.resolve(0.0);
+    }
+
+    // Words a little too wide for their cell stay whole, running into its
+    // padding as in a browser.
+    if keep_words_whole_in_cells(doc) > 0 {
         doc.resolve(0.0);
     }
 
     // Text cut short by its box ends in "…", once the boxes have their
     // final widths.
-    if ellipsize_overflowing_text(&mut doc) > 0 {
+    if ellipsize_overflowing_text(doc) > 0 {
         doc.resolve(0.0);
     }
 
     // Lines between rows that Blitz's collapsed borders would lose, and
     // one-sided borders (accent bars) on rounded boxes.
-    if separate_collapsed_borders(&mut doc) + square_one_sided_borders(&mut doc) > 0 {
+    if separate_collapsed_borders(doc) + square_one_sided_borders(doc) > 0 {
         doc.resolve(0.0);
-    }
-
-    Started {
-        doc,
-        loader,
-        options,
     }
 }
 
@@ -232,6 +263,7 @@ pub(crate) fn finish(started: Started) -> (BaseDocument, Painting, Page) {
         mut doc,
         loader,
         options,
+        expand,
     } = started;
     let scale = options.scale.max(0.5);
     let width = options.width.max(200);
@@ -239,6 +271,7 @@ pub(crate) fn finish(started: Started) -> (BaseDocument, Painting, Page) {
     if options.allow_remote {
         doc.handle_messages();
         doc.resolve(0.0);
+        fix_up(&mut doc, expand);
     }
 
     // Content wider than the pane (fixed-width tables, expanded scroll
